@@ -1,4 +1,10 @@
+
 # SmartSheet – Excel Automation & Intelligence Platform
+
+[![Live Demo](https://img.shields.io/badge/Live-Demo-brightgreen)](https://smartsheet-i7hkf4byllfgdbpy4wx4qx.streamlit.app/)
+
+An intelligent platform for automated data analysis,
+cleaning, visualization, and natural-language querying.
 
 **Turn raw CSV and Excel spreadsheets into clean data, interactive visualizations, natural-language answers, and executive-ready reports in minutes.**
 
