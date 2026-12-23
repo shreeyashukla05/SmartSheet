@@ -1,0 +1,835 @@
+"""LLM-powered structured query planning and safe execution for SmartSheet.
+
+Uses GroqLLMClient to convert a natural-language question and dataset schema
+metadata into a strict JSON analysis plan, validates every field against the
+DataFrame schema, executes all calculations strictly via Pandas, and falls back
+gracefully to the deterministic rule-based engine when needed.
+"""
+
+import json
+import re
+from typing import Any
+
+import pandas as pd
+
+from src.advanced_analysis import (
+    _resolve_column_name,
+    detect_anomalies,
+    filter_dataset,
+    generate_business_insights,
+)
+from src.cleaner import detect_missing_values
+from src.derived_metrics import compute_derived_metric
+from src.llm_client import GroqLLMClient, is_groq_configured
+from src.profiler import profile_dataset
+from src.query_engine import (
+    _build_response,
+    _format_number,
+    _is_currency_metric,
+    answer_question,
+)
+from src.visualizer import classify_columns
+
+
+SUPPORTED_PLAN_INTENTS = {
+    "group_extremum",
+    "group_comparison",
+    "column_sum",
+    "column_average",
+    "column_min",
+    "column_max",
+    "column_min_max",
+    "top_n",
+    "most_frequent_category",
+    "missing_values",
+    "most_missing_column",
+    "row_count",
+    "dataset_summary",
+    "correlation",
+    "conditional_filter",
+    "conditional_aggregation",
+    "anomaly_detection",
+    "business_insights",
+    "ambiguous",
+    "unsupported",
+}
+
+_SUPPORTED_AGGREGATIONS = {"sum", "mean", "count", "min", "max", None}
+
+
+def build_schema_summary(df: pd.DataFrame) -> dict[str, Any]:
+    """Build privacy-preserving schema metadata (no raw data rows or secrets)."""
+    classified = classify_columns(df)
+    columns_info: list[dict[str, Any]] = []
+
+    role_lookup: dict[str, str] = {}
+    for role, cols in classified.items():
+        for col in cols:
+            role_lookup[col] = role
+
+    for col in df.columns:
+        col_name = str(col)
+        columns_info.append(
+            {
+                "name": col_name,
+                "role": role_lookup.get(col_name, "categorical"),
+                "dtype": str(df[col].dtype),
+                "null_count": int(df[col].isna().sum()),
+            }
+        )
+
+    return {
+        "row_count": int(len(df)),
+        "column_count": int(df.shape[1]),
+        "columns": columns_info,
+    }
+
+
+def _build_planner_prompts(
+    question: str, schema_summary: dict[str, Any]
+) -> tuple[str, str]:
+    """Create system and user prompts asking Groq for a strict JSON plan."""
+    system_prompt = (
+        "You are an analytical query planner for SmartSheet. Convert the user's "
+        "question into a strict JSON analysis plan using ONLY the provided dataset "
+        "schema. Never invent numbers, never output Python code, and never guess "
+        "when a question is ambiguous.\n\n"
+        "Return a single JSON object with these exact keys:\n"
+        '- "intent": one of ["group_extremum", "group_comparison", "column_sum", '
+        '"column_average", "column_min", "column_max", "column_min_max", "top_n", '
+        '"most_frequent_category", "missing_values", "most_missing_column", '
+        '"row_count", "dataset_summary", "correlation", "conditional_filter", '
+        '"conditional_aggregation", "anomaly_detection", "business_insights", '
+        '"ambiguous", "unsupported"]\n'
+        '- "group_column": exact column name from schema or null\n'
+        '- "metric_column": exact numerical column name from schema or null\n'
+        '- "aggregation": one of ["sum", "mean", "count", "min", "max", null]\n'
+        '- "sort_order": one of ["desc", "asc", null]\n'
+        '- "top_n": integer (default 5) or null\n'
+        '- "conditions": list of objects {"column": str, "operator": '
+        '"equals|not_equals|greater_than|greater_than_or_equal|less_than|'
+        'less_than_or_equal|between|contains|not_contains", "value": any, '
+        '"value_end": any_or_null}\n'
+        '- "columns": list of exact column names (e.g. for correlation) or []\n'
+        '- "derived_metric": null, OR when a requested metric does not exist directly '
+        'in the schema but can be computed from two numerical columns (for example, '
+        'Sales = Quantity * Price, Revenue = Quantity * Unit Price, Profit = Revenue - Cost), '
+        'provide an object:\n'
+        '  {"name": str, "operation": "add|subtract|multiply|divide", '
+        '"left_column": exact_numeric_col, "right_column": exact_numeric_col}\n'
+        '- "clarification_reason": short string if ambiguous or unsupported, else null\n\n'
+        "IMPORTANT RULES:\n"
+        "1. Do NOT return intent='ambiguous' if a requested metric like Sales, "
+        "Revenue, or Profit can be safely computed via derived_metric from two exact "
+        "numerical columns in the schema.\n"
+        "2. Use intent='group_comparison' with aggregation='sum' and sort_order='desc' "
+        "for grouped breakdowns such as 'total revenue for each product', 'sales by category', "
+        "'revenue generated by each customer', 'total profit for every product', or 'break down sales by region'. "
+        "Only use intent='column_sum' for overall totals across all rows (e.g., 'total sales across all products').\n"
+        "3. Use intent='group_extremum' with aggregation='sum' and sort_order='desc' for "
+        "'which product generated the highest sales', 'which category generated the most revenue', "
+        "or 'which customer contributed the most profit'. Only use intent='column_max' for the highest "
+        "individual row/transaction value.\n"
+        "4. Recognize common synonyms (Cost/Unit Cost/Purchase Cost, Revenue/Sales, Quantity/Units, Price/Unit Price), "
+        "but NEVER invent a Profit formula if no cost column exists or if multiple columns are ambiguous—return intent='ambiguous' "
+        "with a clear clarification_reason instead."
+    )
+
+    user_prompt = (
+        f"Dataset schema:\n{json.dumps(schema_summary, indent=2)}\n\n"
+        f"User question: {question}"
+    )
+    return system_prompt, user_prompt
+
+
+def _resolve_plan_column(
+    raw_col: Any, columns: list[str]
+) -> str | None:
+    """Validate and normalize an optional column reference from a plan."""
+    if raw_col is None:
+        return None
+    col_str = str(raw_col).strip()
+    if not col_str:
+        return None
+    return _resolve_column_name(col_str, columns)
+
+
+def _validate_numeric_column(df: pd.DataFrame, col: str) -> None:
+    """Ensure a selected metric column is numeric and non-boolean."""
+    if not pd.api.types.is_numeric_dtype(df[col]) or pd.api.types.is_bool_dtype(
+        df[col]
+    ):
+        raise ValueError(f"Column '{col}' is not a numerical column.")
+
+
+def validate_and_execute_plan(
+    df: pd.DataFrame,
+    question: str,
+    plan: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate an LLM-generated analysis plan and execute it via Pandas.
+
+    Raises ValueError if the plan schema, columns, or operations are invalid.
+    """
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError(
+            f"Expected a pandas DataFrame, but received {type(df).__name__}."
+        )
+    if not isinstance(plan, dict):
+        raise ValueError("Analysis plan must be a JSON object.")
+
+    intent = str(plan.get("intent", "")).strip()
+    if intent not in SUPPORTED_PLAN_INTENTS:
+        raise ValueError(f"Unsupported plan intent '{intent}'.")
+
+    working_df = df.copy()
+    columns = [str(c) for c in working_df.columns]
+    working_df.columns = columns
+    classified = classify_columns(working_df)
+
+    aggregation = plan.get("aggregation")
+    if aggregation is not None:
+        aggregation = str(aggregation).strip().lower()
+    if aggregation not in _SUPPORTED_AGGREGATIONS:
+        raise ValueError(f"Unsupported aggregation '{aggregation}'.")
+
+    sort_order = plan.get("sort_order")
+    if sort_order is not None:
+        sort_order = str(sort_order).strip().lower()
+        if sort_order not in {"asc", "desc"}:
+            raise ValueError(f"Unsupported sort_order '{sort_order}'.")
+
+    group_col = _resolve_plan_column(plan.get("group_column"), columns)
+    metric_col = _resolve_plan_column(plan.get("metric_column"), columns)
+
+    raw_cols = plan.get("columns") or []
+    if not isinstance(raw_cols, list):
+        raise ValueError("'columns' in analysis plan must be a list.")
+    plan_columns = [
+        resolved
+        for c in raw_cols
+        if (resolved := _resolve_plan_column(c, columns)) is not None
+    ]
+
+    raw_conditions = plan.get("conditions") or []
+    if not isinstance(raw_conditions, list):
+        raise ValueError("'conditions' in analysis plan must be a list.")
+
+    raw_derived = plan.get("derived_metric")
+    if raw_derived is not None and not isinstance(raw_derived, dict):
+        raise ValueError("'derived_metric' in analysis plan must be an object or null.")
+
+    normalized_plan = {
+        "intent": intent,
+        "group_column": group_col,
+        "metric_column": metric_col,
+        "derived_metric": raw_derived,
+        "aggregation": aggregation,
+        "sort_order": sort_order,
+        "top_n": plan.get("top_n"),
+        "conditions": raw_conditions,
+        "columns": plan_columns,
+        "clarification_reason": plan.get("clarification_reason"),
+    }
+
+    def _finish(resp: dict[str, Any]) -> dict[str, Any]:
+        resp["structured_plan"] = normalized_plan
+        resp["query_mode"] = "groq_llm"
+        return resp
+
+    if intent == "ambiguous":
+        reason = plan.get("clarification_reason") or (
+            "Your question could match multiple columns or interpretations. "
+            "Please clarify which column you mean."
+        )
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent="ambiguous",
+                selected_columns=plan_columns,
+                answer=str(reason),
+                result_data=None,
+                explanation="The AI planner detected ambiguity and requested clarification instead of guessing.",
+                confidence="low",
+                validation_status="ambiguous",
+                error=str(reason),
+            )
+        )
+
+    if intent == "unsupported":
+        reason = plan.get("clarification_reason") or (
+            "That request is outside the supported SmartSheet analytical operations."
+        )
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent="unsupported",
+                selected_columns=[],
+                answer=str(reason),
+                result_data=None,
+                explanation="The AI planner identified this request as unsupported.",
+                confidence="low",
+                validation_status="unsupported",
+                error=str(reason),
+            )
+        )
+
+    if intent == "row_count":
+        result_df = pd.DataFrame(
+            [
+                {"Metric": "Total Rows", "Value": len(working_df)},
+                {"Metric": "Total Columns", "Value": working_df.shape[1]},
+            ]
+        )
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent="row_count",
+                selected_columns=[],
+                answer=f"There are {len(working_df):,} row(s) and {working_df.shape[1]} column(s) in this dataset.",
+                result_data=result_df,
+                explanation="Executed row count directly via Pandas after AI plan validation.",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    if intent == "dataset_summary":
+        profile = profile_dataset(working_df)
+        if profile["is_empty"]:
+            return _finish(
+                _build_response(
+                    question=question,
+                    detected_intent="dataset_summary",
+                    selected_columns=[],
+                    answer=f"The dataset is empty ({profile['total_rows']} rows, {profile['total_columns']} columns).",
+                    result_data=None,
+                    explanation="Profiled dataset using profile_dataset().",
+                    confidence="high",
+                    validation_status="valid",
+                )
+            )
+        answer = (
+            f"This dataset has {profile['total_rows']:,} rows and {profile['total_columns']} columns "
+            f"({len(classified['numerical'])} numerical, {len(classified['categorical'])} categorical, "
+            f"{len(classified['datetime'])} date/time, and {len(classified['identifier'])} identifier). "
+            f"It contains {profile['total_missing_values']:,} missing value(s) and "
+            f"{profile['duplicate_rows']:,} duplicate row(s)."
+        )
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent="dataset_summary",
+                selected_columns=columns,
+                answer=answer,
+                result_data=profile["column_summary"],
+                explanation="Summarized dataset using profile_dataset() and classify_columns().",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    if working_df.empty or working_df.shape[1] == 0:
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent=intent,
+                selected_columns=[],
+                answer="This dataset has no rows or columns to analyze.",
+                result_data=None,
+                explanation="Cannot execute column calculations on an empty dataset.",
+                confidence="high",
+                validation_status="empty",
+                error="Dataset is empty.",
+            )
+        )
+
+    # Apply optional pre-filters safely via filter_dataset
+    active_df = working_df
+    filter_note = ""
+    cond_cols: list[str] = []
+    if raw_conditions:
+        filter_res = filter_dataset(working_df, raw_conditions)
+        active_df = filter_res["filtered_df"]
+        filter_note = filter_res["explanation"] + " "
+        cond_cols = [c["column"] for c in filter_res["conditions_applied"]]
+        normalized_plan["conditions"] = filter_res["conditions_applied"]
+
+    # Compute optional validated derived metric on the working copy
+    derived_note = ""
+    derived_source_cols: list[str] = []
+    if raw_derived is not None:
+        active_df, derived_meta = compute_derived_metric(active_df, raw_derived)
+        metric_col = derived_meta["column_name"]
+        derived_source_cols = list(derived_meta["source_columns"])
+        normalized_plan["metric_column"] = metric_col
+        normalized_plan["derived_metric"] = {
+            "name": derived_meta["name"],
+            "operation": derived_meta["operation"],
+            "left_column": derived_meta["left_column"],
+            "right_column": derived_meta["right_column"],
+            "formula": derived_meta["formula"],
+        }
+        derived_note = f"Computed derived metric '{metric_col}' = {derived_meta['formula']}. "
+        if derived_meta["division_by_zero_count"] > 0:
+            derived_note += (
+                f"Handled {derived_meta['division_by_zero_count']} division-by-zero row(s) as missing. "
+            )
+    combined_note = f"{filter_note}{derived_note}"
+
+    if intent == "conditional_filter":
+        if not raw_conditions:
+            raise ValueError("conditional_filter intent requires at least one condition.")
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent="conditional_filter",
+                selected_columns=cond_cols,
+                answer=filter_res["explanation"],
+                result_data=active_df,
+                explanation="Filtered dataset safely via filter_dataset() from the validated AI plan.",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    if intent in {"missing_values", "most_missing_column"}:
+        missing_info = detect_missing_values(active_df)
+        missing_by_col = missing_info["missing_by_column"]
+        missing_pct = missing_info["missing_percentage_by_column"]
+        table_df = (
+            pd.DataFrame(
+                [
+                    {
+                        "Column": c,
+                        "Missing Count": missing_by_col[c],
+                        "Missing (%)": missing_pct[c],
+                    }
+                    for c in missing_by_col
+                ]
+            )
+            .sort_values(by="Missing Count", ascending=False)
+            .reset_index(drop=True)
+        )
+        if intent == "most_missing_column":
+            max_missing = max(missing_by_col.values(), default=0)
+            if max_missing == 0:
+                ans = "No columns have missing values."
+                sel: list[str] = []
+            else:
+                sel = [c for c, cnt in missing_by_col.items() if cnt == max_missing]
+                ans = f"{', '.join(sel)} has the most missing values ({max_missing:,}, {missing_pct[sel[0]]:.2f}%)."
+        else:
+            sel = missing_info["columns_with_missing"]
+            ans = (
+                f"There are {missing_info['total_missing']:,} missing value(s) across {len(sel)} column(s)."
+                if missing_info["total_missing"] > 0
+                else "No missing values were found in this dataset."
+            )
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent=intent,
+                selected_columns=sel,
+                answer=ans,
+                result_data=table_df,
+                explanation=f"{filter_note}Analyzed missing values via detect_missing_values().",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    if intent == "anomaly_detection":
+        target = [metric_col] if metric_col else (plan_columns or None)
+        anomaly_res = detect_anomalies(active_df, columns=target)
+        summary_df = anomaly_res["summary_table"]
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent="anomaly_detection",
+                selected_columns=list(summary_df["Column"]) if not summary_df.empty else [],
+                answer=anomaly_res["message"],
+                result_data=summary_df if not summary_df.empty else None,
+                explanation=f"{filter_note}Executed IQR and Z-score anomaly detection via detect_anomalies().",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    if intent == "business_insights":
+        insights_res = generate_business_insights(active_df)
+        insights_list = insights_res["insights"]
+        insights_df = pd.DataFrame(insights_list) if insights_list else None
+        ans = " ".join(item["detail"] for item in insights_list[:2]) or insights_res["summary"]
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent="business_insights",
+                selected_columns=columns,
+                answer=ans,
+                result_data=insights_df,
+                explanation=f"{filter_note}{insights_res['summary']}",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    if intent == "correlation":
+        target_cols = (
+            [c for c in plan_columns if c in set(classified["numerical"])]
+            if len(plan_columns) >= 2
+            else classified["numerical"]
+        )
+        if len(target_cols) < 2:
+            return _finish(
+                _build_response(
+                    question=question,
+                    detected_intent="correlation",
+                    selected_columns=target_cols,
+                    answer="Correlation requires at least two numerical columns.",
+                    result_data=None,
+                    explanation="Fewer than two numerical columns available.",
+                    confidence="high",
+                    validation_status="unsupported",
+                    error="At least two numerical columns are required.",
+                )
+            )
+        corr_matrix = active_df[target_cols].corr(numeric_only=True)
+        pairs = []
+        for i in range(len(target_cols)):
+            for j in range(i + 1, len(target_cols)):
+                c1, c2 = target_cols[i], target_cols[j]
+                val = corr_matrix.loc[c1, c2]
+                pairs.append(
+                    {
+                        "Column 1": c1,
+                        "Column 2": c2,
+                        "Correlation": None if pd.isna(val) else round(float(val), 4),
+                    }
+                )
+        pairs_df = pd.DataFrame(pairs)
+        valid_pairs = pairs_df.dropna(subset=["Correlation"])
+        if valid_pairs.empty:
+            ans = "Correlation could not be computed due to constant or missing pairs."
+        else:
+            best = valid_pairs.loc[valid_pairs["Correlation"].abs().idxmax()]
+            ans = (
+                f"The strongest correlation is between '{best['Column 1']}' and "
+                f"'{best['Column 2']}' (r = {best['Correlation']:.4f})."
+            )
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent="correlation",
+                selected_columns=target_cols,
+                answer=ans,
+                result_data=pairs_df,
+                explanation=f"{filter_note}Computed Pearson correlation via Pandas .corr().",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    if intent == "most_frequent_category":
+        target_col = group_col or metric_col or (plan_columns[0] if plan_columns else None)
+        if not target_col:
+            raise ValueError("most_frequent_category requires a target column.")
+        valid = active_df[target_col].dropna()
+        if valid.empty:
+            return _finish(
+                _build_response(
+                    question=question,
+                    detected_intent=intent,
+                    selected_columns=[target_col],
+                    answer=f"Column '{target_col}' contains only missing values.",
+                    result_data=None,
+                    explanation="No non-null values found.",
+                    confidence="high",
+                    validation_status="empty_column",
+                    error=f"Column '{target_col}' is all null.",
+                )
+            )
+        counts = valid.value_counts().reset_index()
+        counts.columns = [target_col, "Count"]
+        top_count = int(counts["Count"].iloc[0])
+        top_vals = counts[counts["Count"] == top_count][target_col].astype(str).tolist()
+        share_pct = round((top_count / len(valid)) * 100, 2)
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent=intent,
+                selected_columns=[target_col],
+                answer=f"In '{target_col}', '{', '.join(top_vals)}' occurs most frequently ({top_count:,} times, {share_pct:.2f}%).",
+                result_data=counts,
+                explanation=f"{filter_note}Computed value frequencies using Pandas .value_counts().",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    if intent in {"group_extremum", "group_comparison"}:
+        if not group_col or not metric_col:
+            raise ValueError(
+                f"{intent} requires both 'group_column' and 'metric_column'."
+            )
+        _validate_numeric_column(active_df, metric_col)
+        subset = active_df[[group_col, metric_col]].dropna()
+        if subset.empty:
+            return _finish(
+                _build_response(
+                    question=question,
+                    detected_intent=intent,
+                    selected_columns=[group_col, metric_col],
+                    answer=f"No valid non-null pairs exist for '{group_col}' and '{metric_col}'.",
+                    result_data=None,
+                    explanation="Filtered or paired values are empty.",
+                    confidence="high",
+                    validation_status="empty_column",
+                    error="No valid data for group analysis.",
+                )
+            )
+
+        agg_choice = aggregation or "sum"
+        agg_label_map = {
+            "sum": "Total",
+            "mean": "Mean",
+            "count": "Count",
+            "min": "Min",
+            "max": "Max",
+        }
+        primary_col = agg_label_map[agg_choice]
+        grouped = subset.groupby(group_col, as_index=False)[metric_col].agg(
+            Total="sum", Mean="mean", Count="count", Min="min", Max="max"
+        )
+        ascending = sort_order == "asc"
+        sorted_df = grouped.sort_values(by=primary_col, ascending=ascending).reset_index(
+            drop=True
+        )
+        selected_cols = list(
+            dict.fromkeys([group_col, metric_col] + derived_source_cols + cond_cols)
+        )
+
+        is_money = _is_currency_metric(metric_col)
+        if intent == "group_extremum":
+            best_val = sorted_df[primary_col].iloc[0]
+            winners = sorted_df[sorted_df[primary_col] == best_val][group_col].astype(str).tolist()
+            ext_label = "lowest" if ascending else "highest"
+            ans = (
+                f"'{', '.join(winners)}' has the {ext_label} {agg_choice} "
+                f"{metric_col} at {_format_number(best_val, is_currency=is_money)}."
+            )
+        else:
+            top_r = sorted_df.iloc[0]
+            bot_r = sorted_df.iloc[-1]
+            ans = (
+                f"Compared {metric_col} ({agg_choice}) across {len(sorted_df)} '{group_col}' groups. "
+                f"Top: '{top_r[group_col]}' ({_format_number(top_r[primary_col], is_currency=is_money)}); "
+                f"Bottom: '{bot_r[group_col]}' ({_format_number(bot_r[primary_col], is_currency=is_money)})."
+            )
+
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent=intent,
+                selected_columns=selected_cols,
+                answer=ans,
+                result_data=sorted_df,
+                explanation=f"{combined_note}Executed Pandas groupby('{group_col}')['{metric_col}'] aggregation ({agg_choice}).",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    # Numeric metric intents & top_n & conditional_aggregation
+    if not metric_col:
+        raise ValueError(f"{intent} requires a valid 'metric_column'.")
+    _validate_numeric_column(active_df, metric_col)
+
+    if intent == "top_n":
+        valid_df = active_df.dropna(subset=[metric_col])
+        if valid_df.empty:
+            return _finish(
+                _build_response(
+                    question=question,
+                    detected_intent=intent,
+                    selected_columns=[metric_col],
+                    answer=f"Column '{metric_col}' contains only missing values.",
+                    result_data=None,
+                    explanation="No non-null values to rank.",
+                    confidence="high",
+                    validation_status="empty_column",
+                    error="No non-null values.",
+                )
+            )
+        raw_n = plan.get("top_n")
+        try:
+            n_rows = max(1, min(int(raw_n) if raw_n is not None else 5, 100))
+        except (TypeError, ValueError):
+            n_rows = 5
+        ascending = sort_order == "asc"
+        sorted_df = valid_df.sort_values(by=metric_col, ascending=ascending).head(n_rows).reset_index(drop=True)
+        direction = "bottom" if ascending else "top"
+        preview = ", ".join(_format_number(v) for v in sorted_df[metric_col].tolist())
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent=intent,
+                selected_columns=list(
+                    dict.fromkeys([metric_col] + derived_source_cols + cond_cols)
+                ),
+                answer=f"The {direction} {len(sorted_df)} value(s) of '{metric_col}' are: {preview}.",
+                result_data=sorted_df,
+                explanation=f"{combined_note}Sorted rows by '{metric_col}' via Pandas.",
+                confidence="high",
+                validation_status="valid",
+            )
+        )
+
+    valid_series = active_df[metric_col].dropna()
+    if valid_series.empty:
+        return _finish(
+            _build_response(
+                question=question,
+                detected_intent=intent,
+                selected_columns=list(
+                    dict.fromkeys([metric_col] + derived_source_cols + cond_cols)
+                ),
+                answer=f"No valid non-null values found in '{metric_col}'.",
+                result_data=None,
+                explanation=f"{combined_note}All values in '{metric_col}' are missing or filtered out.",
+                confidence="high",
+                validation_status="empty_column",
+                error="No non-null values available.",
+            )
+        )
+
+    selected_cols = list(
+        dict.fromkeys([metric_col] + derived_source_cols + cond_cols)
+    )
+    effective_agg = aggregation
+    if intent == "column_sum":
+        effective_agg = "sum"
+    elif intent == "column_average":
+        effective_agg = "mean"
+    elif intent == "column_min":
+        effective_agg = "min"
+    elif intent == "column_max":
+        effective_agg = "max"
+
+    if intent == "column_min_max":
+        min_v, max_v = float(valid_series.min()), float(valid_series.max())
+        res_df = pd.DataFrame([{"Column": metric_col, "Minimum": min_v, "Maximum": max_v}])
+        ans = f"For '{metric_col}', minimum is {_format_number(min_v)} and maximum is {_format_number(max_v)}."
+    elif effective_agg == "mean":
+        val = float(valid_series.mean())
+        res_df = pd.DataFrame([{"Column": metric_col, "Average": val, "Count": int(len(valid_series))}])
+        ans = f"The average of '{metric_col}' is {_format_number(val)}."
+    elif effective_agg == "min":
+        val = float(valid_series.min())
+        res_df = pd.DataFrame([{"Column": metric_col, "Minimum": val, "Count": int(len(valid_series))}])
+        ans = f"The minimum of '{metric_col}' is {_format_number(val)}."
+    elif effective_agg == "max":
+        val = float(valid_series.max())
+        res_df = pd.DataFrame([{"Column": metric_col, "Maximum": val, "Count": int(len(valid_series))}])
+        ans = f"The maximum of '{metric_col}' is {_format_number(val)}."
+    elif effective_agg == "count":
+        val_cnt = int(len(valid_series))
+        res_df = pd.DataFrame([{"Column": metric_col, "Count": val_cnt}])
+        ans = f"There are {val_cnt:,} valid value(s) in '{metric_col}'."
+    else:
+        val = float(valid_series.sum())
+        res_df = pd.DataFrame([{"Column": metric_col, "Total": val, "Count": int(len(valid_series))}])
+        ans = f"The total of '{metric_col}' is {_format_number(val)}."
+
+    return _finish(
+        _build_response(
+            question=question,
+            detected_intent=intent,
+            selected_columns=selected_cols,
+            answer=ans,
+            result_data=res_df,
+            explanation=f"{combined_note}Executed calculation directly on '{metric_col}' via Pandas.",
+            confidence="high",
+            validation_status="valid",
+        )
+    )
+
+
+def ask_smartsheet_with_llm(
+    df: pd.DataFrame,
+    question: str,
+    use_llm: bool = True,
+    llm_client: GroqLLMClient | None = None,
+) -> dict[str, Any]:
+    """Answer a dataset question using Groq AI planning with safe rule-based fallback.
+
+    1. When ``use_llm`` is False or GROQ_API_KEY is not configured, executes the
+       deterministic rule-based engine (`answer_question`).
+    2. When Groq is enabled, requests a strict JSON analysis plan using schema
+       metadata only, validates and executes it via Pandas, and falls back to
+       the rule-based engine on API errors or malformed plans.
+    """
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError(
+            f"Expected a pandas DataFrame, but received {type(df).__name__}."
+        )
+
+    if not isinstance(question, str) or not question.strip():
+        resp = answer_question(df, question)
+        resp["query_mode"] = "rule_based"
+        resp["structured_plan"] = None
+        return resp
+
+    clean_question = question.strip()
+
+    # Check if Groq should be used
+    client = llm_client or GroqLLMClient()
+    if not use_llm or not client.is_configured():
+        fallback_resp = answer_question(df, clean_question)
+        fallback_resp["query_mode"] = "rule_based"
+        fallback_resp["structured_plan"] = None
+        if use_llm and not is_groq_configured() and llm_client is None:
+            fallback_resp["explanation"] = (
+                f"{fallback_resp['explanation']} (Groq API key not configured; used rule-based engine.)"
+            )
+        return fallback_resp
+
+    # Block obvious code-injection / arbitrary execution attempts locally too
+    if re.search(r"\b(eval|exec|__import__|os\.system|subprocess)\b", clean_question.lower()):
+        return _build_response(
+            question=clean_question,
+            detected_intent="unsupported",
+            selected_columns=[],
+            answer="Code execution requests are not permitted. Ask an analytical question about your data instead.",
+            result_data=None,
+            explanation="Safety guard blocked arbitrary code execution phrasing.",
+            confidence="high",
+            validation_status="unsupported",
+            error="Unsafe query blocked.",
+        ) | {"query_mode": "safety_guard", "structured_plan": None}
+
+    schema_summary = build_schema_summary(df)
+    system_prompt, user_prompt = _build_planner_prompts(clean_question, schema_summary)
+    llm_result = client.complete_json(system_prompt=system_prompt, user_prompt=user_prompt)
+
+    if not llm_result["ok"] or not llm_result["parsed_json"]:
+        fallback_resp = answer_question(df, clean_question)
+        fallback_resp["query_mode"] = "rule_based_fallback"
+        fallback_resp["structured_plan"] = None
+        llm_err = llm_result.get("error_message") or "Groq planner unavailable."
+        fallback_resp["explanation"] = (
+            f"{fallback_resp['explanation']} (Groq fallback reason: {llm_err})"
+        )
+        return fallback_resp
+
+    plan = llm_result["parsed_json"]
+    try:
+        return validate_and_execute_plan(df, clean_question, plan)
+    except Exception as plan_err:
+        fallback_resp = answer_question(df, clean_question)
+        fallback_resp["query_mode"] = "rule_based_fallback"
+        fallback_resp["structured_plan"] = plan
+        fallback_resp["explanation"] = (
+            f"{fallback_resp['explanation']} (AI plan validation fallback: {plan_err})"
+        )
+        return fallback_resp
